@@ -1,0 +1,195 @@
+# ─────────────────────────────────────────────────────────────
+# Fluent Bit — RBAC
+# ─────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: fluent-bit
+  namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: fluent-bit
+rules:
+  - apiGroups: [""]
+    resources:
+      - namespaces
+      - pods
+      - nodes
+      - nodes/proxy
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: fluent-bit
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: fluent-bit
+subjects:
+  - kind: ServiceAccount
+    name: fluent-bit
+    namespace: kube-system
+---
+# ─────────────────────────────────────────────────────────────
+# Fluent Bit ConfigMap
+#
+# CPU OPTIMIZATION STRATEGY:
+#   1. grep filter runs FIRST — drops ~99% of normal logs before
+#      any expensive processing (Kubernetes metadata enrichment)
+#   2. Mem_Buf_Limit caps memory per input
+#   3. Flush interval = 1s for low latency
+#   4. Only lines matching ERROR|Exception|Fail|CRITICAL|FATAL
+#      ever reach the HTTP output
+# ─────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fluent-bit-config
+  namespace: kube-system
+data:
+  fluent-bit.conf: |
+    [SERVICE]
+        Flush           1
+        Daemon          Off
+        Log_Level       warn
+        Parsers_File    /fluent-bit/etc/parsers.conf
+        HTTP_Server     Off
+        storage.type    memory
+
+    # ── Input ───────────────────────────────────────────────
+    [INPUT]
+        Name              tail
+        Tag               kube.*
+        Path              /var/log/containers/*.log
+        multiline.parser  docker, cri
+        DB                /var/log/flb_kube.db
+        Mem_Buf_Limit     5MB
+        Skip_Long_Lines   On
+        Refresh_Interval  5
+        Ignore_Older      60s
+
+    # ── Filter 1: EARLY DROP — discard non-error logs ────────
+    # This is the CPU optimization: only ERROR/Exception/Fail logs
+    # pass through to the expensive Kubernetes enrichment filter.
+    [FILTER]
+        Name    grep
+        Match   kube.*
+        Regex   log (ERROR|Exception|Fail|CRITICAL|FATAL)
+
+    # ── Filter 2: Enrich with Kubernetes pod metadata ────────
+    [FILTER]
+        Name                kubernetes
+        Match               kube.*
+        Kube_URL            https://kubernetes.default.svc:443
+        Kube_CA_File        /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+        Kube_Token_File     /var/run/secrets/kubernetes.io/serviceaccount/token
+        Kube_Tag_Prefix     kube.var.log.containers.
+        Merge_Log           On
+        Keep_Log            On
+        K8S-Logging.Parser  On
+        K8S-Logging.Exclude On
+        Buffer_Size         10KB
+        Labels              On
+        Annotations         Off
+
+    # ── Output: HTTP POST to AIOps FastAPI on the host ───────
+    # host.k3d.internal resolves to the host machine in k3d clusters
+    [OUTPUT]
+        Name              http
+        Match             kube.*
+        Host              host.k3d.internal
+        Port              8000
+        URI               /logs
+        Format            json
+        json_date_key     timestamp
+        json_date_format  iso8601
+        Retry_Limit       3
+        net.connect_timeout    5
+        net.keepalive          On
+
+  parsers.conf: |
+    [PARSER]
+        Name        docker
+        Format      json
+        Time_Key    time
+        Time_Format %Y-%m-%dT%H:%M:%S.%L
+        Time_Keep   Off
+
+    [PARSER]
+        Name        cri
+        Format      regex
+        Regex       ^(?<time>[^ ]+) (?<stream>stdout|stderr) (?<logtag>[^ ]*) (?<log>.*)$
+        Time_Key    time
+        Time_Format %Y-%m-%dT%H:%M:%S.%L%z
+        Time_Keep   Off
+---
+# ─────────────────────────────────────────────────────────────
+# Fluent Bit DaemonSet
+# Runs on every node; mounts host log directories read-only
+# ─────────────────────────────────────────────────────────────
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: fluent-bit
+  namespace: kube-system
+  labels:
+    app: fluent-bit
+spec:
+  selector:
+    matchLabels:
+      app: fluent-bit
+  template:
+    metadata:
+      labels:
+        app: fluent-bit
+    spec:
+      serviceAccountName: fluent-bit
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+        - key: node-role.kubernetes.io/master
+          operator: Exists
+          effect: NoSchedule
+      containers:
+        - name: fluent-bit
+          image: cr.fluentbit.io/fluent/fluent-bit:3.3
+          ports:
+            - containerPort: 2020
+              name: http
+          resources:
+            requests:
+              memory: "16Mi"
+              cpu: "10m"
+            limits:
+              memory: "64Mi"
+              cpu: "100m"
+          volumeMounts:
+            - name: config
+              mountPath: /fluent-bit/etc/
+            - name: varlog
+              mountPath: /var/log
+              readOnly: true
+            - name: varlibdockercontainers
+              mountPath: /var/lib/docker/containers
+              readOnly: true
+            - name: etcmachineid
+              mountPath: /etc/machine-id
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: fluent-bit-config
+        - name: varlog
+          hostPath:
+            path: /var/log
+        - name: varlibdockercontainers
+          hostPath:
+            path: /var/lib/docker/containers
+        - name: etcmachineid
+          hostPath:
+            path: /etc/machine-id
+            type: File

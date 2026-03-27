@@ -1,0 +1,257 @@
+# ─────────────────────────────────────────────────────────────
+# Payment Service — Python script mounted from ConfigMap
+# Hit GET /trigger-fail to simulate cascading failure
+# ─────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: payment-server-script
+  namespace: default
+data:
+  server.py: |
+    #!/usr/bin/env python3
+    """
+    Payment microservice.
+    GET /          → 200 OK
+    GET /health    → liveness probe
+    GET /trigger-fail → simulates DB timeout + OOM error logs + CPU spike
+    """
+    import http.server
+    import json
+    import logging
+    import math
+    import os
+    import sys
+    import threading
+    import time
+
+    logging.basicConfig(
+        level=logging.INFO,
+        stream=sys.stdout,
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
+    log = logging.getLogger("payment-service")
+
+    ERROR_PAYLOAD = {
+        "level": "ERROR",
+        "service": "payment-service",
+        "message": "Database Timeout Exception: Connection pool exhausted after 30000ms",
+        "error_type": "java.sql.SQLException",
+        "details": "OOM - Out of Memory: GC overhead limit exceeded",
+        "stack_trace": [
+            "at payment.db.ConnectionPool.acquire(ConnectionPool.java:142)",
+            "at payment.service.PaymentProcessor.processTransaction(PaymentProcessor.java:89)",
+            "at payment.api.PaymentController.charge(PaymentController.java:56)",
+        ],
+        "affected_transactions": 1547,
+        "retry_count": 3,
+    }
+
+    class PaymentHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass  # suppress default access logs
+
+        def do_GET(self):
+            if self.path == "/trigger-fail":
+                threading.Thread(target=self._simulate_failure, daemon=True).start()
+                self._send(200, b"Failure simulation triggered\n")
+            elif self.path == "/health":
+                self._send(200, b"OK\n")
+            else:
+                self._send(200, b"Payment Service v1.0 - GET /trigger-fail to simulate failure\n")
+
+        def _send(self, code, body):
+            self.send_response(code)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _simulate_failure(self):
+            log.error("CRITICAL: Payment service entering failure mode")
+            for i in range(30):
+                log.error("CRITICAL FAILURE [%d/30]: %s", i + 1, json.dumps(ERROR_PAYLOAD))
+                time.sleep(0.15)
+            log.error(
+                "Exception in thread payment-worker: OOM - Out of memory heap space exceeded"
+            )
+            log.error(
+                "FATAL: CrashLoopBackOff imminent — payment pod restarted 3 times in last 5 minutes"
+            )
+            # CPU spike for ~8 seconds
+            log.error("Exception: Entering CPU spike — GC recovery loop")
+            deadline = time.time() + 8
+            while time.time() < deadline:
+                _ = [math.sqrt(x) for x in range(20_000)]
+
+    if __name__ == "__main__":
+        port = int(os.environ.get("PORT", "8080"))
+        server = http.server.HTTPServer(("0.0.0.0", port), PaymentHandler)
+        log.info("Payment service listening on :%d", port)
+        server.serve_forever()
+---
+# ─────────────────────────────────────────────────────────────
+# Frontend — nginx:alpine (ultra-lightweight)
+# ─────────────────────────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  namespace: default
+  labels:
+    app: frontend
+    tier: frontend
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: frontend
+  template:
+    metadata:
+      labels:
+        app: frontend
+        tier: frontend
+    spec:
+      containers:
+        - name: frontend
+          image: nginx:alpine
+          ports:
+            - containerPort: 80
+          resources:
+            requests:
+              memory: "16Mi"
+              cpu: "10m"
+            limits:
+              memory: "32Mi"
+              cpu: "50m"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend
+  namespace: default
+spec:
+  selector:
+    app: frontend
+  ports:
+    - port: 80
+      targetPort: 80
+---
+# ─────────────────────────────────────────────────────────────
+# Cart — nginx:alpine
+# ─────────────────────────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cart
+  namespace: default
+  labels:
+    app: cart
+    tier: backend
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: cart
+  template:
+    metadata:
+      labels:
+        app: cart
+        tier: backend
+    spec:
+      containers:
+        - name: cart
+          image: nginx:alpine
+          ports:
+            - containerPort: 80
+          resources:
+            requests:
+              memory: "16Mi"
+              cpu: "10m"
+            limits:
+              memory: "32Mi"
+              cpu: "50m"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cart
+  namespace: default
+spec:
+  selector:
+    app: cart
+  ports:
+    - port: 80
+      targetPort: 80
+---
+# ─────────────────────────────────────────────────────────────
+# Payment — python:3.11-alpine + mounted script
+# ─────────────────────────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: payment
+  namespace: default
+  labels:
+    app: payment
+    tier: backend
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: payment
+  template:
+    metadata:
+      labels:
+        app: payment
+        tier: backend
+      annotations:
+        prometheus.io/scrape: "false"
+    spec:
+      containers:
+        - name: payment
+          image: python:3.11-alpine
+          command: ["python", "/app/server.py"]
+          ports:
+            - containerPort: 8080
+          env:
+            - name: PORT
+              value: "8080"
+          resources:
+            requests:
+              memory: "48Mi"
+              cpu: "20m"
+            limits:
+              memory: "96Mi"
+              cpu: "300m"
+          volumeMounts:
+            - name: server-script
+              mountPath: /app
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 10
+      volumes:
+        - name: server-script
+          configMap:
+            name: payment-server-script
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: payment
+  namespace: default
+spec:
+  selector:
+    app: payment
+  ports:
+    - port: 8080
+      targetPort: 8080
+  type: ClusterIP

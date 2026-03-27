@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "allow": [
+      "Read(//c/Users/Lenovo/**)",
+      "Bash(./ai-env/bin/pip show:*)",
+      "Bash(./ai-env/Scripts/pip show:*)",
+      "Bash(find ./ai-env -name pip* -type f)",
+      "Bash(./ai-env/bin/pip list:*)",
+      "Bash(./ai-env/bin/python3 -m pip list)"
+    ]
+  }
+}
