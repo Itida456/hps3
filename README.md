@@ -1,4 +1,4 @@
-# AIOps Real-Time Observability System
+# Chaos Engineering & Resilience Platform for Kubernetes
 
 Hackathon project: ingest live logs from a k3d cluster, run ML-based root cause analysis, and trigger automated remediation — end to end under 15 seconds.
 
